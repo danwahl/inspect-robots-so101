@@ -172,10 +172,15 @@ def test_act_rejects_wrong_camera_shape(shape: tuple[int, ...]) -> None:
 
 
 class FakeTensor:
-    """Minimal torch.Tensor stand-in: ndim/shape/slicing/unsqueeze/squeeze/numpy."""
+    """Minimal torch.Tensor stand-in: ndim/shape/slicing/unsqueeze/squeeze/numpy.
 
-    def __init__(self, arr: Any) -> None:
+    ``bfloat16`` stands in for a dtype numpy cannot hold: ``numpy()`` refuses it until
+    ``float()`` casts it away, as torch does.
+    """
+
+    def __init__(self, arr: Any, bfloat16: bool = False) -> None:
         self.arr = np.asarray(arr, dtype=np.float64)
+        self.bfloat16 = bfloat16
 
     @property
     def ndim(self) -> int:
@@ -186,13 +191,16 @@ class FakeTensor:
         return self.arr.shape
 
     def unsqueeze(self, dim: int) -> FakeTensor:
-        return FakeTensor(np.expand_dims(self.arr, dim))
+        return FakeTensor(np.expand_dims(self.arr, dim), self.bfloat16)
 
     def squeeze(self, dim: int) -> FakeTensor:
-        return FakeTensor(np.squeeze(self.arr, dim))
+        return FakeTensor(np.squeeze(self.arr, dim), self.bfloat16)
 
     def __getitem__(self, idx: Any) -> FakeTensor:
-        return FakeTensor(self.arr[idx])
+        return FakeTensor(self.arr[idx], self.bfloat16)
+
+    def float(self) -> FakeTensor:
+        return FakeTensor(self.arr)
 
     def detach(self) -> FakeTensor:
         return self
@@ -201,6 +209,8 @@ class FakeTensor:
         return self
 
     def numpy(self) -> np.ndarray:
+        if self.bfloat16:
+            raise TypeError("Got unsupported ScalarType BFloat16")
         return self.arr
 
 
@@ -212,6 +222,7 @@ def _install_lerobot_fakes(
     rename_map: dict[str, str] | None = None,
     hub_adapter: bool = False,
     supports_rtc: bool = True,
+    bfloat16: bool = False,
 ) -> dict[str, Any]:
     """Install fakes for torch, peft, huggingface_hub and the lerobot modules the seam
     imports."""
@@ -236,7 +247,7 @@ def _install_lerobot_fakes(
         def predict_action_chunk(self, batch: Any, **kw: Any) -> FakeTensor:
             calls["predict_batch"] = batch
             calls.setdefault("predict_kwargs", []).append(kw)
-            return FakeTensor(chunk)
+            return FakeTensor(chunk, bfloat16)
 
     class _FakePolicyClass:
         @staticmethod
@@ -309,7 +320,9 @@ def _install_lerobot_fakes(
     torch_mod.no_grad = nullcontext  # type: ignore[attr-defined]
 
     def _stack(tensors: list[FakeTensor], dim: int = 0) -> FakeTensor:
-        return FakeTensor(np.stack([t.arr for t in tensors], axis=dim))
+        return FakeTensor(
+            np.stack([t.arr for t in tensors], axis=dim), any(t.bfloat16 for t in tensors)
+        )
 
     torch_mod.stack = _stack  # type: ignore[attr-defined]
     torch_mod.from_numpy = lambda arr: arr  # type: ignore[attr-defined]
@@ -389,6 +402,18 @@ def test_default_predict_unsqueezes_2d_chunk(monkeypatch: pytest.MonkeyPatch) ->
     out = pol.act(_obs())
     assert len(out) == 2
     assert np.array_equal(out.actions[1].data, chunk[1])
+
+
+def test_default_predict_casts_a_bfloat16_chunk_before_unnormalizing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunk = np.arange(1 * 2 * 6, dtype=float).reshape(1, 2, 6)
+    calls = _install_lerobot_fakes(monkeypatch, chunk=chunk, bfloat16=True)
+    pol = LeRobotPolicy(_seam_cfg())
+    pol.reset(Scene(id="s", instruction="x"))
+    out = pol.act(_obs())
+    assert not any(t.bfloat16 for t in calls["postprocessed"])
+    assert np.array_equal(out.actions[1].data, chunk[0, 1])
 
 
 def test_default_predict_built_once(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -169,6 +169,9 @@ class _Inference:
             chunk = chunk.unsqueeze(0)
         if cfg.rtc:
             self._leftover = chunk[:, cfg.chunk_size :]
+        # A policy that runs in bfloat16 hands its chunk back in it, and the postprocessor
+        # unnormalizes in the dtype it is given, which would round every action to bfloat16.
+        chunk = chunk.float()
         out = torch.stack(
             [self._postprocessor(chunk[:, i, :]) for i in range(chunk.shape[1])], dim=1
         ).squeeze(0)
